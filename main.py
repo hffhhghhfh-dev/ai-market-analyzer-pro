@@ -1,484 +1,375 @@
 import asyncio
 import logging
-import os
+import html
 
 from aiohttp import web
-
-from aiogram import Bot, Dispatcher
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart, Command
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart
 from aiogram.types import (
-    Message,
-    ReplyKeyboardMarkup,
-    KeyboardButton
+Message,
+CallbackQuery,
+Update,
+InlineKeyboardMarkup,
+InlineKeyboardButton
 )
-from aiogram.webhook.aiohttp_server import (
-    SimpleRequestHandler,
-    setup_application
+
+from core.config import (
+BOT_TOKEN,
+PORT,
+RENDER_EXTERNAL_URL,
+WEBHOOK_SECRET,
+CRYPTO_PAIRS,
+FOREX_PAIRS,
+TIMEFRAMES,
+DEFAULT_TIMEFRAMES,
+validate_config
 )
 
 from core.signal_engine import SignalEngine
 
-
-# ==============================
-# CONFIGURATION
-# ==============================
-
 logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
+level=logging.INFO,
+format="%(asctime)s | %(levelname)s | %(message)s"
 )
 
-TOKEN = os.getenv("BOT_TOKEN")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
-PORT = int(os.getenv("PORT", "10000"))
-BASE_URL = os.getenv("RENDER_EXTERNAL_URL")
-
-if not TOKEN:
-    raise RuntimeError("BOT_TOKEN не установлен!")
-
-if not BASE_URL:
-    raise RuntimeError("RENDER_EXTERNAL_URL не установлен!")
-
-if not WEBHOOK_SECRET:
-    raise RuntimeError("WEBHOOK_SECRET не установлен!")
-
-WEBHOOK_PATH = f"/webhook/{WEBHOOK_SECRET}"
-WEBHOOK_URL = BASE_URL.rstrip("/") + WEBHOOK_PATH
-
-bot = Bot(
-    token=TOKEN,
-    default=DefaultBotProperties(parse_mode=ParseMode.HTML)
-)
-
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 engine = SignalEngine()
 
-user_settings = {}
-
-CRYPTO_PAIRS = [
-    "BTC/USDT",
-    "ETH/USDT",
-    "BNB/USDT",
-    "SOL/USDT"
-]
-
-FOREX_PAIRS = [
-    "EUR/GBP",
-    "EUR/JPY",
-    "GBP/JPY",
-    "AUD/JPY",
-    "EUR/CHF",
-    "GBP/CHF",
-    "EUR/USD",
-    "GBP/USD",
-    "USD/JPY",
-    "USD/CHF",
-    "USD/CAD",
-    "AUD/USD",
-    "NZD/USD"
-]
-
-TIMEFRAMES = ["M1", "M3", "M5", "M10", "M15", "M30"]
-
-
-# ==============================
-# KEYBOARD
-# ==============================
-
-keyboard = ReplyKeyboardMarkup(
-    keyboard=[
-        [
-            KeyboardButton(text="📊 Анализ рынка"),
-            KeyboardButton(text="💰 Выбрать пару")
-        ],
-        [
-            KeyboardButton(text="⏱ Таймфреймы"),
-            KeyboardButton(text="📈 Индикаторы")
-        ],
-        [
-            KeyboardButton(text="🌍 Forex"),
-            KeyboardButton(text="₿ Crypto")
-        ],
-        [
-            KeyboardButton(text="ℹ️ Помощь")
-        ]
-    ],
-    resize_keyboard=True
+def main_keyboard():
+return InlineKeyboardMarkup(inline_keyboard=[
+[
+InlineKeyboardButton(
+text="₿ Криптовалюты",
+callback_data="market:crypto"
 )
+],
+[
+InlineKeyboardButton(
+text="💱 Forex",
+callback_data="market:forex"
+)
+]
+])
 
+def pairs_keyboard(market):
+pairs = CRYPTO_PAIRS if market == "crypto" else FOREX_PAIRS
 
-def get_settings(user_id):
-    if user_id not in user_settings:
-        user_settings[user_id] = {
-            "symbol": "BTC/USDT",
-            "market": "crypto",
-            "timeframes": ["M1", "M5", "M15"]
-        }
+buttons = []
+row = []
 
-    return user_settings[user_id]
+for index, pair in enumerate(pairs):
+    row.append(
+        InlineKeyboardButton(
+            text=pair,
+            callback_data=f"pair:{market}:{index}"
+        )
+    )
 
+    if len(row) == 2:
+        buttons.append(row)
+        row = []
 
-# ==============================
-# START
-# ==============================
+if row:
+    buttons.append(row)
+
+buttons.append([
+    InlineKeyboardButton(
+        text="⬅️ Назад",
+        callback_data="back:main"
+    )
+])
+
+return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+def timeframe_keyboard(market, index):
+return InlineKeyboardMarkup(inline_keyboard=[
+[
+InlineKeyboardButton(
+text="M1",
+callback_data=f"analyze:{market}:{index}:M1"
+),
+InlineKeyboardButton(
+text="M3",
+callback_data=f"analyze:{market}:{index}:M3"
+)
+],
+[
+InlineKeyboardButton(
+text="M5",
+callback_data=f"analyze:{market}:{index}:M5"
+),
+InlineKeyboardButton(
+text="M10",
+callback_data=f"analyze:{market}:{index}:M10"
+)
+],
+[
+InlineKeyboardButton(
+text="M15",
+callback_data=f"analyze:{market}:{index}:M15"
+),
+InlineKeyboardButton(
+text="M30",
+callback_data=f"analyze:{market}:{index}:M30"
+)
+],
+[
+InlineKeyboardButton(
+text="📊 Анализ нескольких таймфреймов",
+callback_data=f"multi:{market}:{index}"
+)
+],
+[
+InlineKeyboardButton(
+text="⬅️ Назад",
+callback_data=f"market:{market}"
+)
+]
+])
+
+def format_result(result):
+signal = result.get("signal", "NEUTRAL")
+
+labels = {
+    "BUY": "🟢 ПОКУПКА (BUY)",
+    "SELL": "🔴 ПРОДАЖА (SELL)",
+    "NEUTRAL": "🟡 НЕЙТРАЛЬНО",
+    "ERROR": "⚠️ ОШИБКА АНАЛИЗА"
+}
+
+lines = [
+    f"<b>{html.escape(str(result.get('symbol', '')))}</b>",
+    f"Таймфрейм: {html.escape(str(result.get('timeframe', '')))}",
+    "",
+    f"<b>Сигнал: {labels.get(signal, signal)}</b>"
+]
+
+if signal == "ERROR":
+    lines.append(
+        html.escape(str(result.get("message", "Неизвестная ошибка")))
+    )
+    return "\n".join(lines)
+
+lines.extend([
+    f"Сила сигнала: {result.get('strength', 0)}",
+    f"Тренд: {html.escape(str(result.get('trend', 'Не определён')))}",
+    f"Цена: {result.get('price', '—')}",
+    f"RSI: {result.get('rsi', '—')}",
+    f"ADX: {result.get('adx', '—')}",
+    f"Голоса BUY: {result.get('buy_votes', 0)}",
+    f"Голоса SELL: {result.get('sell_votes', 0)}"
+])
+
+reasons = result.get("reasons", [])
+
+if reasons:
+    lines.append("\n<b>Причины:</b>")
+    for reason in reasons[:5]:
+        lines.append(f"• {html.escape(str(reason))}")
+
+return "\n".join(lines)
 
 @dp.message(CommandStart())
-async def start(message: Message):
-    get_settings(message.from_user.id)
-
-    await message.answer(
-        "🚀 <b>AI MARKET ANALYZER PRO</b>\n\n"
-        "Добро пожаловать!\n\n"
-        "📊 Технический анализ рынка\n"
-        "📈 Более 50 технических показателей\n"
-        "🧠 Анализ тренда и объёма\n"
-        "⚡ Анализ нескольких таймфреймов\n\n"
-        "Выберите действие:",
-        reply_markup=keyboard
-    )
-
-
-# ==============================
-# HELP
-# ==============================
-
-@dp.message(Command("help"))
-@dp.message(lambda m: m.text == "ℹ️ Помощь")
-async def help_command(message: Message):
-    await message.answer(
-        "ℹ️ <b>ПОМОЩЬ</b>\n\n"
-        "📊 Анализ рынка — анализ выбранной пары.\n"
-        "💰 Выбрать пару — выбор инструмента.\n"
-        "⏱ Таймфреймы — доступные интервалы.\n"
-        "📈 Индикаторы — список показателей.\n"
-        "🌍 Forex — валютные пары.\n"
-        "₿ Crypto — криптовалюты."
-    )
-
-
-# ==============================
-# CRYPTO MENU
-# ==============================
-
-@dp.message(lambda m: m.text == "₿ Crypto")
-async def crypto_menu(message: Message):
-    buttons = [
-        [KeyboardButton(text=p)]
-        for p in CRYPTO_PAIRS
-    ]
-
-    buttons.append([
-        KeyboardButton(text="⬅️ Главное меню")
-    ])
-
-    await message.answer(
-        "₿ <b>ВЫБЕРИТЕ КРИПТОВАЛЮТУ</b>",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=buttons,
-            resize_keyboard=True
-        )
-    )
-
-
-# ==============================
-# FOREX MENU
-# ==============================
-
-@dp.message(lambda m: m.text == "🌍 Forex")
-async def forex_menu(message: Message):
-    buttons = [
-        [KeyboardButton(text=p)]
-        for p in FOREX_PAIRS
-    ]
-
-    buttons.append([
-        KeyboardButton(text="⬅️ Главное меню")
-    ])
-
-    await message.answer(
-        "🌍 <b>FOREX — 13 ВАЛЮТНЫХ ПАР</b>\n\n"
-        "Выберите нужную пару:",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=buttons,
-            resize_keyboard=True
-        )
-    )
-
-
-# ==============================
-# SELECT PAIR
-# ==============================
-
-@dp.message(
-    lambda m: m.text in CRYPTO_PAIRS + FOREX_PAIRS
+async def start_handler(message: Message):
+await message.answer(
+"🤖 <b>AI MARKET ANALYZER PRO</b>\n\n"
+"Выберите рынок для технического анализа:",
+reply_markup=main_keyboard(),
+parse_mode="HTML"
 )
-async def select_pair(message: Message):
-    settings = get_settings(message.from_user.id)
 
-    settings["symbol"] = message.text
-    settings["market"] = (
-        "forex" if message.text in FOREX_PAIRS else "crypto"
+@dp.callback_query(F.data == "back:main")
+async def back_main(callback: CallbackQuery):
+await callback.message.edit_text(
+"Выберите рынок:",
+reply_markup=main_keyboard()
+)
+await callback.answer()
+
+@dp.callback_query(F.data.startswith("market:"))
+async def market_handler(callback: CallbackQuery):
+market = callback.data.split(":")[1]
+
+title = "₿ Криптовалюты" if market == "crypto" else "💱 Forex"
+
+await callback.message.edit_text(
+    f"{title}\n\nВыберите торговую пару:",
+    reply_markup=pairs_keyboard(market)
+)
+
+await callback.answer()
+
+@dp.callback_query(F.data.startswith("pair:"))
+async def pair_handler(callback: CallbackQuery):
+_, market, index_text = callback.data.split(":")
+index = int(index_text)
+
+pairs = CRYPTO_PAIRS if market == "crypto" else FOREX_PAIRS
+
+if index < 0 or index >= len(pairs):
+    await callback.answer("Неверная пара", show_alert=True)
+    return
+
+pair = pairs[index]
+
+await callback.message.edit_text(
+    f"📊 Пара: <b>{html.escape(pair)}</b>\n\n"
+    "Выберите таймфрейм:",
+    reply_markup=timeframe_keyboard(market, index),
+    parse_mode="HTML"
+)
+
+await callback.answer()
+
+@dp.callback_query(F.data.startswith("analyze:"))
+async def analyze_handler(callback: CallbackQuery):
+_, market, index_text, timeframe = callback.data.split(":")
+index = int(index_text)
+
+pairs = CRYPTO_PAIRS if market == "crypto" else FOREX_PAIRS
+
+if index < 0 or index >= len(pairs) or timeframe not in TIMEFRAMES:
+    await callback.answer("Неверные параметры", show_alert=True)
+    return
+
+pair = pairs[index]
+
+await callback.answer("Анализирую рынок...")
+
+await callback.message.edit_text(
+    f"⏳ Анализирую {html.escape(pair)} ({timeframe})..."
+)
+
+result = await engine.analyze(
+    symbol=pair,
+    timeframe=timeframe,
+    market=market
+)
+
+await callback.message.edit_text(
+    format_result(result),
+    reply_markup=timeframe_keyboard(market, index),
+    parse_mode="HTML"
+)
+
+@dp.callback_query(F.data.startswith("multi:"))
+async def multi_handler(callback: CallbackQuery):
+_, market, index_text = callback.data.split(":")
+index = int(index_text)
+
+pairs = CRYPTO_PAIRS if market == "crypto" else FOREX_PAIRS
+
+if index < 0 or index >= len(pairs):
+    await callback.answer("Неверная пара", show_alert=True)
+    return
+
+pair = pairs[index]
+
+await callback.answer("Запускаю комплексный анализ...")
+
+await callback.message.edit_text(
+    f"⏳ Анализирую {html.escape(pair)} на нескольких таймфреймах..."
+)
+
+result = await engine.analyze_multiple_timeframes(
+    symbol=pair,
+    timeframes=DEFAULT_TIMEFRAMES,
+    market=market
+)
+
+signal = result.get("signal", "ERROR")
+
+labels = {
+    "BUY": "🟢 ПОКУПКА (BUY)",
+    "SELL": "🔴 ПРОДАЖА (SELL)",
+    "NEUTRAL": "🟡 НЕЙТРАЛЬНО",
+    "ERROR": "⚠️ НЕТ ДАННЫХ"
+}
+
+lines = [
+    f"<b>{html.escape(pair)}</b>",
+    "",
+    f"<b>Общий сигнал: {labels.get(signal, signal)}</b>",
+    f"Согласие таймфреймов: {result.get('agreement', 0)}%",
+    f"BUY: {result.get('buy_votes', 0)}",
+    f"SELL: {result.get('sell_votes', 0)}",
+    f"NEUTRAL: {result.get('neutral_votes', 0)}",
+    "",
+    "<b>Результаты:</b>"
+]
+
+for timeframe, item in result.get("timeframes", {}).items():
+    item_signal = item.get("signal", "ERROR")
+    lines.append(
+        f"• {timeframe}: {labels.get(item_signal, item_signal)}"
     )
 
-    await message.answer(
-        f"✅ Выбрана пара: <b>{message.text}</b>\n\n"
-        "Нажмите «📊 Анализ рынка»."
-    )
+lines.extend([
+    "",
+    "<i>Согласие таймфреймов не является вероятностью выигрыша.</i>"
+])
 
+await callback.message.edit_text(
+    "\n".join(lines),
+    reply_markup=timeframe_keyboard(market, index),
+    parse_mode="HTML"
+)
 
-# ==============================
-# TIMEFRAMES
-# ==============================
+async def webhook_handler(request):
+if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
+raise web.HTTPUnauthorized()
 
-@dp.message(lambda m: m.text == "⏱ Таймфреймы")
-async def timeframe_menu(message: Message):
-    settings = get_settings(message.from_user.id)
+try:
+    data = await request.json()
+    update = Update.model_validate(data, context={"bot": bot})
+    await dp.feed_update(bot, update)
+except Exception:
+    logging.exception("Ошибка обработки Telegram update")
+    raise web.HTTPBadRequest()
 
-    buttons = [
-        [
-            KeyboardButton(text=tf)
-            for tf in TIMEFRAMES[i:i + 2]
-        ]
-        for i in range(0, len(TIMEFRAMES), 2)
-    ]
+return web.Response(text="OK")
 
-    buttons.append([
-        KeyboardButton(text="⬅️ Главное меню")
-    ])
+async def on_startup(app):
+webhook_url = f"{RENDER_EXTERNAL_URL.rstrip('/')}/webhook"
 
-    await message.answer(
-        "⏱ <b>ВЫБЕРИТЕ ТАЙМФРЕЙМ</b>\n\n"
-        "Доступно: M1, M3, M5, M10, M15, M30.\n"
-        "Можно выбрать несколько интервалов.",
-        reply_markup=ReplyKeyboardMarkup(
-            keyboard=buttons,
-            resize_keyboard=True
-        )
-    )
+await bot.set_webhook(
+    url=webhook_url,
+    secret_token=WEBHOOK_SECRET
+)
 
+logging.info("Webhook установлен: %s", webhook_url)
 
-@dp.message(lambda m: m.text in TIMEFRAMES)
-async def select_timeframe(message: Message):
-    settings = get_settings(message.from_user.id)
-    timeframe = message.text
+async def on_shutdown(app):
+try:
+await bot.delete_webhook()
+except Exception:
+logging.exception("Не удалось удалить webhook")
 
-    if timeframe in settings["timeframes"]:
-        settings["timeframes"].remove(timeframe)
-        action = "удалён"
-    else:
-        settings["timeframes"].append(timeframe)
-        action = "добавлен"
+try:
+    await engine.close()
+except Exception:
+    logging.exception("Ошибка закрытия SignalEngine")
 
-    await message.answer(
-        f"✅ Таймфрейм {timeframe} {action}.\n"
-        f"Выбраны: {', '.join(settings['timeframes'])}"
-    )
-
-
-# ==============================
-# INDICATORS
-# ==============================
-
-@dp.message(lambda m: m.text == "📈 Индикаторы")
-async def indicators_menu(message: Message):
-    await message.answer(
-        "📈 <b>ТЕХНИЧЕСКИЕ ИНДИКАТОРЫ</b>\n\n"
-        "• RSI\n"
-        "• MACD\n"
-        "• EMA / SMA\n"
-        "• Bollinger Bands\n"
-        "• Stochastic\n"
-        "• ATR\n"
-        "• ADX\n"
-        "• CCI\n"
-        "• Williams %R\n"
-        "• OBV\n"
-        "• CMF\n"
-        "• MFI\n"
-        "• VWAP\n"
-        "• Ichimoku\n"
-        "• Parabolic SAR\n"
-        "• Aroon\n"
-        "• Donchian Channels\n"
-        "• Keltner Channels"
-    )
-
-
-# ==============================
-# MARKET ANALYSIS
-# ==============================
-
-@dp.message(lambda m: m.text == "📊 Анализ рынка")
-async def market_analysis(message: Message):
-    settings = get_settings(message.from_user.id)
-
-    symbol = settings["symbol"]
-    timeframes = settings["timeframes"]
-
-    if not timeframes:
-        await message.answer("Сначала выберите таймфреймы.")
-        return
-
-    if settings["market"] == "forex":
-        await message.answer(
-            "⚠️ Источник Forex-котировок ещё не подключён.\n"
-            "Forex-анализ пока недоступен. "
-            "Для него нужен отдельный поставщик данных."
-        )
-        return
-
-    status = await message.answer(
-        "⏳ Получаю котировки Binance...\n"
-        "Провожу технический анализ."
-    )
-
-    try:
-        result = await engine.analyze_multiple_timeframes(
-            symbol=symbol,
-            timeframes=timeframes
-        )
-
-        if result.get("signal") == "ERROR":
-            await status.edit_text(
-                "❌ Ошибка анализа:\n"
-                f"{result.get('message', 'Неизвестная ошибка')}"
-            )
-            return
-
-        signal = result.get("signal", "NEUTRAL")
-
-        if signal == "BUY":
-            emoji = "🟢"
-        elif signal == "SELL":
-            emoji = "🔴"
-        else:
-            emoji = "🟡"
-
-        text = (
-            "🚀 <b>AI MARKET ANALYZER PRO</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"💱 Пара: {symbol}\n"
-            f"{emoji} Направление: <b>{signal}</b>\n"
-            f"📊 Согласованность: {result.get('agreement', 0)}%\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-        )
-
-        for timeframe, data in result.get("timeframes", {}).items():
-            if data.get("signal") == "ERROR":
-                text += (
-                    f"\n⚠️ <b>{timeframe}</b>\n"
-                    f"Ошибка: {data.get('message')}\n"
-                )
-                continue
-
-            text += (
-                f"\n⏱ <b>{timeframe}</b>\n"
-                f"Направление: {data.get('signal')}\n"
-                f"Тренд: {data.get('trend')}\n"
-                f"Сила: {data.get('strength')}%\n"
-                f"Цена: {data.get('price')}\n"
-                f"RSI: {data.get('rsi')}\n"
-                f"ADX: {data.get('adx')}\n"
-            )
-
-        text += (
-            "\n━━━━━━━━━━━━━━━━━━\n"
-            "⚠️ Сила сигнала не является вероятностью выигрыша.\n"
-            "Источник: Binance."
-        )
-
-        await status.edit_text(text)
-
-    except Exception as error:
-        logging.exception("Analysis error")
-        await status.edit_text(
-            "❌ Ошибка анализа:\n"
-            f"{str(error)[:500]}"
-        )
-
-
-# ==============================
-# BACK TO MENU
-# ==============================
-
-@dp.message(lambda m: m.text == "⬅️ Главное меню")
-async def back_to_menu(message: Message):
-    await message.answer(
-        "Главное меню:",
-        reply_markup=keyboard
-    )
-
-
-# ==============================
-# WEBHOOK STARTUP
-# ==============================
-
-async def on_startup(bot: Bot):
-    await bot.set_webhook(
-        url=WEBHOOK_URL,
-        secret_token=WEBHOOK_SECRET,
-        allowed_updates=dp.resolve_used_update_types()
-    )
-
-    logging.info("Webhook установлен: %s", WEBHOOK_URL)
-
-
-async def on_shutdown(bot: Bot):
-    logging.info("Завершение работы бота")
-
-    try:
-        await engine.close()
-    except Exception:
-        logging.exception("Ошибка закрытия SignalEngine")
-
-
-# ==============================
-# WEB APPLICATION
-# ==============================
+await bot.session.close()
 
 def create_app():
-    app = web.Application()
+app = web.Application()
+app.router.add_post("/webhook", webhook_handler)
+app.router.add_get("/", lambda request: web.Response(
+text="AI MARKET ANALYZER PRO is online"
+))
 
-    webhook_handler = SimpleRequestHandler(
-        dispatcher=dp,
-        bot=bot,
-        secret_token=WEBHOOK_SECRET
-    )
+app.on_startup.append(on_startup)
+app.on_shutdown.append(on_shutdown)
 
-    webhook_handler.register(
-        app,
-        path=WEBHOOK_PATH
-    )
+return app
 
-    setup_application(
-        app,
-        dp,
-        bot=bot
-    )
+if name == "main":
+validate_config()
 
-    dp.startup.register(on_startup)
-    dp.shutdown.register(on_shutdown)
-
-    async def health(request):
-        return web.json_response({
-            "success": True,
-            "status": "online",
-            "service": "AI MARKET ANALYZER PRO"
-        })
-
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
-
-    return app
-
-
-if __name__ == "__main__":
-    logging.info("AI MARKET ANALYZER PRO starting...")
-
-    web.run_app(
-        create_app(),
-        host="0.0.0.0",
-        port=PORT
-    )
+web.run_app(
+    create_app(),
+    host="0.0.0.0",
+    port=PORT
+)
