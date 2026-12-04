@@ -1,42 +1,55 @@
-herename: Проверка AI MARKET ANALYZER PRO
+name: Проверка AI MARKET ANALYZER PRO
 
 on:
 push:
-branches: ["main"]
+branches:
+- main
 pull_request:
-branches: ["main"]
+branches:
+- main
 workflow_dispatch:
 
 permissions:
 contents: read
 
 jobs:
-check:
+build:
+name: Проверка Python-проекта
 runs-on: ubuntu-latest
 
 steps:
-  - name: Получить код проекта
+  - name: Получить файлы проекта
     uses: actions/checkout@v4
 
   - name: Установить Python
     uses: actions/setup-python@v5
     with:
       python-version: "3.12"
+      cache: "pip"
 
   - name: Обновить pip
     run: python -m pip install --upgrade pip
 
-  - name: Установить библиотеки
+  - name: Установить зависимости
     run: pip install -r requirements.txt
 
   - name: Проверить синтаксис Python
     run: python -m compileall -q .
 
+  - name: Проверить наличие основных файлов
+    run: |
+      test -f main.py
+      test -f requirements.txt
+      test -f core/indicators.py
+      test -f core/analyzer.py
+      test -f core/data_provider.py
+      test -f core/signal_engine.py
+
   - name: Проверить тесты
     run: |
       if [ -d tests ]; then
-        python -m pip install pytest
+        pip install pytest
         python -m pytest -q
       else
-        echo "Папка tests пока отсутствует. Проверка тестов пропущена."
+        echo "Папка tests отсутствует. Тесты пропущены."
       fi
