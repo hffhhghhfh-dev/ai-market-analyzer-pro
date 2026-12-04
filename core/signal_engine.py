@@ -1,185 +1,112 @@
-import logging
-import asyncio
-
 from core.data_provider import MarketDataProvider
+from core.forex_provider import ForexDataProvider
 from core.indicators import add_indicators
 from core.analyzer import analyze_market
 
-logger = logging.getLogger(name)
-
 class SignalEngine:
+def init(self):
+self.crypto_provider = MarketDataProvider()
+self.forex_provider = ForexDataProvider()
 
-def __init__(self):
-    self.provider = MarketDataProvider()
-    self.initialized = False
-
-async def initialize(self):
-    if not self.initialized:
-        await self.provider.initialize()
-        self.initialized = True
-
-async def close(self):
-    if self.initialized:
-        await self.provider.close()
-        self.initialized = False
-
-async def analyze(
-    self,
-    symbol="BTC/USDT",
-    timeframe="M1"
-):
-    """
-    Получает котировки, рассчитывает индикаторы
-    и формирует аналитический сигнал.
-    """
+async def analyze(self, symbol, timeframe, market="crypto"):
+    if market == "forex":
+        provider = self.forex_provider
+        source = "Twelve Data"
+    else:
+        provider = self.crypto_provider
+        source = "Binance"
 
     try:
-        await self.initialize()
-
-        df = await self.provider.get_ohlcv(
+        df = await provider.fetch_ohlcv(
             symbol=symbol,
-            timeframe=timeframe,
-            limit=250
+            timeframe=timeframe
         )
 
-        # Расчёт технических индикаторов.
         df = add_indicators(df)
-
-        # Анализ рынка.
         result = analyze_market(df)
 
         result["symbol"] = symbol
         result["timeframe"] = timeframe
-        result["candles"] = len(df)
-        result["source"] = "Binance"
+        result["market"] = market
+        result["source"] = source
 
         return result
 
     except Exception as error:
-        logger.exception("Ошибка анализа рынка")
-
         return {
-            "signal": "ERROR",
-            "strength": 0,
             "symbol": symbol,
             "timeframe": timeframe,
+            "market": market,
+            "signal": "ERROR",
             "message": str(error)
         }
 
 async def analyze_multiple_timeframes(
     self,
-    symbol="BTC/USDT",
-    timeframes=None
+    symbol,
+    timeframes,
+    market="crypto"
 ):
-    """
-    Сравнивает сигналы на нескольких таймфреймах.
-    """
-
-    if timeframes is None:
-        timeframes = ["M1", "M5", "M15"]
-
     results = {}
 
-    try:
-        await self.initialize()
-
-        for timeframe in timeframes:
-
-            result = await self.analyze(
-                symbol=symbol,
-                timeframe=timeframe
-            )
-
-            results[timeframe] = result
-
-        valid_results = [
-            result
-            for result in results.values()
-            if result.get("signal") in ["BUY", "SELL"]
-        ]
-
-        buy_count = sum(
-            1 for result in valid_results
-            if result["signal"] == "BUY"
+    for timeframe in timeframes:
+        results[timeframe] = await self.analyze(
+            symbol=symbol,
+            timeframe=timeframe,
+            market=market
         )
 
-        sell_count = sum(
-            1 for result in valid_results
-            if result["signal"] == "SELL"
-        )
+    valid_results = [
+        result for result in results.values()
+        if result.get("signal") in ("BUY", "SELL", "NEUTRAL")
+    ]
 
-        if buy_count > sell_count:
-            final_signal = "BUY"
-
-        elif sell_count > buy_count:
-            final_signal = "SELL"
-
-        else:
-            final_signal = "NEUTRAL"
-
-        agreement = 0
-
-        if valid_results:
-            agreement = round(
-                max(buy_count, sell_count)
-                / len(valid_results) * 100,
-                2
-            )
-
-        return {
-            "symbol": symbol,
-            "signal": final_signal,
-            "agreement": agreement,
-            "buy_count": buy_count,
-            "sell_count": sell_count,
-            "timeframes": results,
-            "message": (
-                "Мультитаймфреймовый анализ завершён. "
-                "Согласованность сигналов не является "
-                "вероятностью прибыльной сделки."
-            )
-        }
-
-    except Exception as error:
-        logger.exception("Ошибка мультитаймфреймового анализа")
-
-        return {
-            "symbol": symbol,
-            "signal": "ERROR",
-            "message": str(error),
-            "timeframes": results
-        }
-
-async def test_signal_engine():
-
-engine = SignalEngine()
-
-try:
-    result = await engine.analyze_multiple_timeframes(
-        symbol="BTC/USDT",
-        timeframes=["M1", "M5", "M15"]
+    buy_votes = sum(
+        1 for result in valid_results
+        if result["signal"] == "BUY"
     )
 
-    print("\n========== AI MARKET ANALYZER PRO ==========")
+    sell_votes = sum(
+        1 for result in valid_results
+        if result["signal"] == "SELL"
+    )
 
-    print("Пара:", result.get("symbol"))
-    print("Сигнал:", result.get("signal"))
-    print("Согласованность:", result.get("agreement"), "%")
+    neutral_votes = sum(
+        1 for result in valid_results
+        if result["signal"] == "NEUTRAL"
+    )
 
-    for timeframe, data in result.get(
-        "timeframes", {}
-    ).items():
+    total = len(valid_results)
 
-        print("\nТаймфрейм:", timeframe)
-        print("Сигнал:", data.get("signal"))
-        print("Сила:", data.get("strength"))
-        print("Тренд:", data.get("trend"))
-        print("Цена:", data.get("price"))
+    if total == 0:
+        overall_signal = "ERROR"
+        agreement = 0
+    else:
+        if buy_votes > total / 2:
+            overall_signal = "BUY"
+        elif sell_votes > total / 2:
+            overall_signal = "SELL"
+        else:
+            overall_signal = "NEUTRAL"
 
-    print("\n============================================")
+        agreement = round(
+            max(buy_votes, sell_votes, neutral_votes)
+            / total * 100,
+            1
+        )
 
-finally:
-    await engine.close()
+    return {
+        "symbol": symbol,
+        "market": market,
+        "signal": overall_signal,
+        "agreement": agreement,
+        "buy_votes": buy_votes,
+        "sell_votes": sell_votes,
+        "neutral_votes": neutral_votes,
+        "total_timeframes": total,
+        "timeframes": results
+    }
 
-if name == "main":
-asyncio.run(test_signal_engine())
+async def close(self):
+    await self.crypto_provider.close()
+    await self.forex_provider.close()
