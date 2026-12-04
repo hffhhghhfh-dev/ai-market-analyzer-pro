@@ -1,125 +1,136 @@
-import asyncio
 import logging
 
 import ccxt.async_support as ccxt
 import pandas as pd
 
-from core.config import (
-    CRYPTO_EXCHANGE,
-    CANDLE_LIMIT,
-    TIMEFRAMES
-)
-
+from core.config import CRYPTO_EXCHANGE, CANDLE_LIMIT, MIN_CANDLES
 
 class MarketDataProvider:
+def init(self):
+self.exchange = None
 
-    def __init__(self):
-        self.exchange = None
+async def initialize(self):
+    if self.exchange is not None:
+        return
 
-    async def initialize(self):
-        if self.exchange is not None:
-            return
+    exchange_class = getattr(ccxt, CRYPTO_EXCHANGE)
 
-        exchange_class = getattr(ccxt, CRYPTO_EXCHANGE)
+    self.exchange = exchange_class({
+        "enableRateLimit": True,
+        "timeout": 20000,
+        "options": {
+            "defaultType": "spot"
+        }
+    })
 
-        self.exchange = exchange_class({
-            "enableRateLimit": True,
-            "timeout": 20000,
-            "options": {
-                "defaultType": "spot"
-            }
-        })
+    await self.exchange.load_markets()
+    logging.info("Binance подключён")
 
-        await self.exchange.load_markets()
+async def fetch_ohlcv(self, symbol, timeframe="M1", limit=None):
+    await self.initialize()
 
-        logging.info("Binance подключён")
+    limit = limit or CANDLE_LIMIT
 
-    async def fetch_ohlcv(
-        self,
+    timeframe_map = {
+        "M1": "1m",
+        "M3": "3m",
+        "M5": "5m",
+        "M15": "15m",
+        "M30": "30m"
+    }
+
+    if symbol not in self.exchange.markets:
+        raise ValueError(f"Пара {symbol} не найдена на Binance")
+
+    if timeframe == "M10":
+        raw_timeframe = "5m"
+        raw_limit = min(limit * 2 + 10, 1000)
+    elif timeframe in timeframe_map:
+        raw_timeframe = timeframe_map[timeframe]
+        raw_limit = min(limit + 5, 1000)
+    else:
+        raise ValueError(f"Неподдерживаемый таймфрейм: {timeframe}")
+
+    raw = await self.exchange.fetch_ohlcv(
         symbol,
-        timeframe="M1",
-        limit=None
-    ):
-        await self.initialize()
+        timeframe=raw_timeframe,
+        limit=raw_limit
+    )
 
-        if timeframe not in TIMEFRAMES:
-            raise ValueError(
-                f"Неизвестный таймфрейм: {timeframe}"
-            )
+    if not raw:
+        raise RuntimeError("Binance не вернул данные")
 
-        limit = limit or CANDLE_LIMIT
+    df = pd.DataFrame(
+        raw,
+        columns=[
+            "timestamp",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume"
+        ]
+    )
 
-        if not self.exchange.markets.get(symbol):
-            raise ValueError(
-                f"Пара {symbol} не найдена на Binance"
-            )
+    df["timestamp"] = pd.to_datetime(
+        df["timestamp"],
+        unit="ms",
+        utc=True
+    )
 
-        exchange_timeframe = TIMEFRAMES[timeframe]
+    df = df.set_index("timestamp")
+    df = df[~df.index.duplicated(keep="last")]
 
-        if timeframe == "M10":
-            raw = await self.exchange.fetch_ohlcv(
-                symbol,
-                timeframe="5m",
-                limit=limit + 5
-            )
-        else:
-            raw = await self.exchange.fetch_ohlcv(
-                symbol,
-                timeframe=exchange_timeframe,
-                limit=limit
-            )
-
-        if not raw:
-            raise ValueError("Binance не вернул котировки")
-
-        df = pd.DataFrame(
-            raw,
-            columns=[
-                "timestamp",
-                "open",
-                "high",
-                "low",
-                "close",
-                "volume"
-            ]
+    for column in ["open", "high", "low", "close", "volume"]:
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce"
         )
 
-        df["timestamp"] = pd.to_datetime(
-            df["timestamp"],
-            unit="ms",
-            utc=True
-        )
+    df = df.dropna()
 
-        df = df.set_index("timestamp")
-
-        if timeframe == "M10":
-            df = df.resample("10min").agg({
-                "open": "first",
-                "high": "max",
-                "low": "min",
-                "close": "last",
-                "volume": "sum"
-            }).dropna()
-
+    # Убираем последнюю незакрытую свечу.
+    if len(df) > 1:
         df = df.iloc[:-1]
 
-        if len(df) < 100:
-            raise ValueError(
-                "Недостаточно свечей для анализа"
-            )
+    # Binance не предоставляет M10 напрямую.
+    # Формируем M10 из двух свечей M5.
+    if timeframe == "M10":
+        df = df.resample(
+            "10min",
+            label="left",
+            closed="left"
+        ).agg({
+            "open": "first",
+            "high": "max",
+            "low": "min",
+            "close": "last",
+            "volume": "sum"
+        })
 
-        return df.tail(limit)
+        df = df.dropna()
 
-    async def test_connection(self):
-        try:
-            await self.initialize()
-            await self.exchange.fetch_time()
-            return True
-        except Exception:
-            logging.exception("Ошибка подключения Binance")
-            return False
+        if len(df) > 1:
+            df = df.iloc[:-1]
 
-    async def close(self):
-        if self.exchange is not None:
-            await self.exchange.close()
-            self.exchange = None
+    df = df.tail(limit)
+
+    if len(df) < MIN_CANDLES:
+        raise RuntimeError(
+            f"Недостаточно свечей: получено {len(df)}, "
+            f"нужно минимум {MIN_CANDLES}"
+        )
+
+    df = df.reset_index()
+
+    return df
+
+async def test_connection(self):
+    await self.initialize()
+    ticker = await self.exchange.fetch_ticker("BTC/USDT")
+    return ticker
+
+async def close(self):
+    if self.exchange is not None:
+        await self.exchange.close()
+        self.exchange = None
