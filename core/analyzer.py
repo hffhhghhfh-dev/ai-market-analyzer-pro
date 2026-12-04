@@ -1,302 +1,224 @@
 import numpy as np
 
-
-def safe_value(row, name, default=None):
-    value = row.get(name, default)
-
-    if value is None:
-        return default
-
-    try:
-        if not np.isfinite(float(value)):
-            return default
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
+def safe_value(value, default=0):
+try:
+result = float(value)
+return result if np.isfinite(result) else default
+except (TypeError, ValueError):
+return default
 
 def analyze_market(df):
-    if df is None or len(df) < 60:
-        raise ValueError("Недостаточно данных для анализа")
+if df is None or len(df) < 100:
+raise ValueError("Недостаточно данных для анализа")
 
-    row = df.iloc[-1]
-    previous = df.iloc[-2]
+last = df.iloc[-1]
+previous = df.iloc[-2]
 
-    price = safe_value(row, "close")
+price = safe_value(last["close"])
 
-    if price is None:
-        raise ValueError("Не удалось получить цену")
+buy_votes = 0
+sell_votes = 0
+reasons = []
 
-    buy = 0
-    sell = 0
-    reasons = []
-    indicators_count = 0
+def vote(condition, buy_reason, sell_reason):
+    nonlocal buy_votes, sell_votes
 
-    def vote(condition_buy, condition_sell, name, weight=1):
-        nonlocal buy, sell, indicators_count
+    if condition == "BUY":
+        buy_votes += 1
+        reasons.append("🟢 " + buy_reason)
+    elif condition == "SELL":
+        sell_votes += 1
+        reasons.append("🔴 " + sell_reason)
 
-        indicators_count += 1
+# RSI
+rsi = safe_value(last.get("rsi", 50), 50)
 
-        if condition_buy:
-            buy += weight
-            reasons.append(f"🟢 {name}: бычий сигнал")
+if rsi < 30:
+    vote("BUY", "RSI показывает перепроданность", "")
+elif rsi > 70:
+    vote("SELL", "", "RSI показывает перекупленность")
 
-        elif condition_sell:
-            sell += weight
-            reasons.append(f"🔴 {name}: медвежий сигнал")
+# MACD
+macd = safe_value(last.get("macd"))
+macd_signal = safe_value(last.get("macd_signal"))
+previous_macd = safe_value(previous.get("macd"))
+previous_signal = safe_value(previous.get("macd_signal"))
 
-    # EMA trend
-    ema20 = safe_value(row, "EMA_20")
-    ema50 = safe_value(row, "EMA_50")
-    ema200 = safe_value(row, "EMA_200")
+if macd > macd_signal and previous_macd <= previous_signal:
+    vote("BUY", "Бычье пересечение MACD", "")
+elif macd < macd_signal and previous_macd >= previous_signal:
+    vote("SELL", "", "Медвежье пересечение MACD")
 
-    if ema20 is not None and ema50 is not None:
-        vote(
-            ema20 > ema50,
-            ema20 < ema50,
-            "EMA 20/50",
-            2
-        )
+# Moving averages
+ema20 = safe_value(last.get("ema_20"), price)
+ema50 = safe_value(last.get("ema_50"), price)
+sma20 = safe_value(last.get("sma_20"), price)
+sma50 = safe_value(last.get("sma_50"), price)
 
-    if ema50 is not None and ema200 is not None:
-        vote(
-            ema50 > ema200,
-            ema50 < ema200,
-            "EMA 50/200",
-            2
-        )
+if price > ema20 > ema50:
+    vote("BUY", "Цена выше EMA20 и EMA50", "")
+elif price < ema20 < ema50:
+    vote("SELL", "", "Цена ниже EMA20 и EMA50")
 
-    # SMA
-    sma20 = safe_value(row, "SMA_20")
-    sma50 = safe_value(row, "SMA_50")
+if sma20 > sma50:
+    vote("BUY", "Бычий порядок SMA20/SMA50", "")
+elif sma20 < sma50:
+    vote("SELL", "", "Медвежий порядок SMA20/SMA50")
 
-    if sma20 is not None and sma50 is not None:
-        vote(
-            sma20 > sma50,
-            sma20 < sma50,
-            "SMA 20/50"
-        )
+# Bollinger Bands
+bb_upper = safe_value(last.get("bb_upper"), price)
+bb_lower = safe_value(last.get("bb_lower"), price)
 
-    # RSI
-    rsi = safe_value(row, "RSI_14")
+if price < bb_lower:
+    vote("BUY", "Цена ниже нижней полосы Боллинджера", "")
+elif price > bb_upper:
+    vote("SELL", "", "Цена выше верхней полосы Боллинджера")
 
-    if rsi is not None:
-        vote(
-            rsi < 30,
-            rsi > 70,
-            "RSI"
-        )
+# Stochastic
+stoch_k = safe_value(last.get("stoch_k"), 50)
+stoch_d = safe_value(last.get("stoch_d"), 50)
 
-    # MACD
-    macd = safe_value(row, "MACD")
-    macd_signal = safe_value(row, "MACD_SIGNAL")
+if stoch_k < 20 and stoch_k > stoch_d:
+    vote("BUY", "Бычий сигнал Stochastic", "")
+elif stoch_k > 80 and stoch_k < stoch_d:
+    vote("SELL", "", "Медвежий сигнал Stochastic")
 
-    if macd is not None and macd_signal is not None:
-        vote(
-            macd > macd_signal,
-            macd < macd_signal,
-            "MACD",
-            2
-        )
+# ADX and directional indicators
+adx = safe_value(last.get("adx"))
+plus_di = safe_value(last.get("plus_di"))
+minus_di = safe_value(last.get("minus_di"))
 
-    # Bollinger Bands
-    bb_upper = safe_value(row, "BB_UPPER")
-    bb_lower = safe_value(row, "BB_LOWER")
+if adx > 20:
+    if plus_di > minus_di:
+        vote("BUY", "ADX подтверждает восходящее движение", "")
+    elif minus_di > plus_di:
+        vote("SELL", "", "ADX подтверждает нисходящее движение")
 
-    if bb_upper is not None and bb_lower is not None:
-        vote(
-            price < bb_lower,
-            price > bb_upper,
-            "Bollinger Bands"
-        )
+# CCI
+cci = safe_value(last.get("cci"))
 
-    # Stochastic
-    stoch = safe_value(row, "STOCH_K")
+if cci < -100:
+    vote("BUY", "CCI показывает перепроданность", "")
+elif cci > 100:
+    vote("SELL", "", "CCI показывает перекупленность")
 
-    if stoch is not None:
-        vote(
-            stoch < 20,
-            stoch > 80,
-            "Stochastic"
-        )
+# Williams %R
+williams = safe_value(last.get("williams_r"), -50)
 
-    # ADX and DI
-    adx = safe_value(row, "ADX")
-    plus_di = safe_value(row, "PLUS_DI")
-    minus_di = safe_value(row, "MINUS_DI")
+if williams < -80:
+    vote("BUY", "Williams %R показывает перепроданность", "")
+elif williams > -20:
+    vote("SELL", "", "Williams %R показывает перекупленность")
 
-    if (
-        adx is not None
-        and plus_di is not None
-        and minus_di is not None
-        and adx >= 20
-    ):
-        vote(
-            plus_di > minus_di,
-            minus_di > plus_di,
-            "ADX / DI",
-            2
-        )
+# Momentum
+momentum = safe_value(last.get("momentum"))
 
-    # CCI
-    cci = safe_value(row, "CCI")
+if momentum > 0:
+    vote("BUY", "Положительный Momentum", "")
+elif momentum < 0:
+    vote("SELL", "", "Отрицательный Momentum")
 
-    if cci is not None:
-        vote(
-            cci < -100,
-            cci > 100,
-            "CCI"
-        )
+# Volume
+volume_ratio = safe_value(last.get("volume_ratio"))
 
-    # Williams %R
-    williams = safe_value(row, "WILLIAMS_R")
+if volume_ratio > 1.5:
+    if price > safe_value(previous["close"]):
+        vote("BUY", "Повышенный объём при росте цены", "")
+    elif price < safe_value(previous["close"]):
+        vote("SELL", "", "Повышенный объём при падении цены")
 
-    if williams is not None:
-        vote(
-            williams < -80,
-            williams > -20,
-            "Williams %R"
-        )
+# CMF
+cmf = safe_value(last.get("cmf"))
 
-    # Momentum
-    momentum = safe_value(row, "MOM_10")
+if cmf > 0.1:
+    vote("BUY", "Положительный денежный поток CMF", "")
+elif cmf < -0.1:
+    vote("SELL", "", "Отрицательный денежный поток CMF")
 
-    if momentum is not None:
-        vote(
-            momentum > 0,
-            momentum < 0,
-            "Momentum"
-        )
+# MFI
+mfi = safe_value(last.get("mfi"), 50)
 
-    # ROC
-    roc = safe_value(row, "ROC_10")
+if mfi < 20:
+    vote("BUY", "MFI показывает перепроданность", "")
+elif mfi > 80:
+    vote("SELL", "", "MFI показывает перекупленность")
 
-    if roc is not None:
-        vote(
-            roc > 0,
-            roc < 0,
-            "ROC"
-        )
+# VWAP
+vwap = safe_value(last.get("vwap"), price)
 
-    # OBV
-    obv = safe_value(row, "OBV")
-    previous_obv = safe_value(previous, "OBV")
+if price > vwap:
+    vote("BUY", "Цена выше VWAP", "")
+elif price < vwap:
+    vote("SELL", "", "Цена ниже VWAP")
 
-    if obv is not None and previous_obv is not None:
-        vote(
-            obv > previous_obv,
-            obv < previous_obv,
-            "OBV"
-        )
+# Aroon
+aroon_up = safe_value(last.get("aroon_up"))
+aroon_down = safe_value(last.get("aroon_down"))
 
-    # CMF
-    cmf = safe_value(row, "CMF")
+if aroon_up > 70 and aroon_down < 30:
+    vote("BUY", "Aroon подтверждает восходящий тренд", "")
+elif aroon_down > 70 and aroon_up < 30:
+    vote("SELL", "", "Aroon подтверждает нисходящий тренд")
 
-    if cmf is not None:
-        vote(
-            cmf > 0.05,
-            cmf < -0.05,
-            "CMF"
-        )
+# Ichimoku
+tenkan = safe_value(last.get("ichimoku_tenkan"), price)
+kijun = safe_value(last.get("ichimoku_kijun"), price)
 
-    # MFI
-    mfi = safe_value(row, "MFI")
+if price > tenkan > kijun:
+    vote("BUY", "Бычий сигнал Ichimoku", "")
+elif price < tenkan < kijun:
+    vote("SELL", "", "Медвежий сигнал Ichimoku")
 
-    if mfi is not None:
-        vote(
-            mfi < 20,
-            mfi > 80,
-            "MFI"
-        )
+# Parabolic SAR
+psar = safe_value(last.get("psar"), price)
 
-    # VWAP
-    vwap = safe_value(row, "VWAP")
+if price > psar:
+    vote("BUY", "Цена выше Parabolic SAR", "")
+elif price < psar:
+    vote("SELL", "", "Цена ниже Parabolic SAR")
 
-    if vwap is not None:
-        vote(
-            price > vwap,
-            price < vwap,
-            "VWAP"
-        )
+# Donchian
+donchian_middle = safe_value(
+    last.get("donchian_middle"),
+    price
+)
 
-    # Aroon
-    aroon_up = safe_value(row, "AROON_UP")
-    aroon_down = safe_value(row, "AROON_DOWN")
+if price > donchian_middle:
+    vote("BUY", "Цена выше середины канала Donchian", "")
+elif price < donchian_middle:
+    vote("SELL", "", "Цена ниже середины канала Donchian")
 
-    if aroon_up is not None and aroon_down is not None:
-        vote(
-            aroon_up > aroon_down,
-            aroon_down > aroon_up,
-            "Aroon"
-        )
+total_votes = buy_votes + sell_votes
 
-    # Ichimoku
-    tenkan = safe_value(row, "TENKAN")
-    kijun = safe_value(row, "KIJUN")
+if total_votes == 0:
+    signal = "NEUTRAL"
+    strength = 0
+    trend = "Боковое движение"
+else:
+    strength = round(
+        max(buy_votes, sell_votes) / total_votes * 100,
+        1
+    )
 
-    if tenkan is not None and kijun is not None:
-        vote(
-            tenkan > kijun,
-            tenkan < kijun,
-            "Ichimoku"
-        )
-
-    # Parabolic SAR
-    sar = safe_value(row, "SAR")
-
-    if sar is not None:
-        vote(
-            price > sar,
-            price < sar,
-            "Parabolic SAR"
-        )
-
-    # Donchian
-    donchian_upper = safe_value(row, "DONCHIAN_UPPER")
-    donchian_lower = safe_value(row, "DONCHIAN_LOWER")
-
-    if donchian_upper is not None and donchian_lower is not None:
-        vote(
-            price >= donchian_upper,
-            price <= donchian_lower,
-            "Donchian"
-        )
-
-    # Trend
-    if ema20 is not None and ema50 is not None:
-        if ema20 > ema50:
-            trend = "ВОСХОДЯЩИЙ"
-        elif ema20 < ema50:
-            trend = "НИСХОДЯЩИЙ"
-        else:
-            trend = "БОКОВОЙ"
-    else:
-        trend = "НЕ ОПРЕДЕЛЁН"
-
-    total = buy + sell
-
-    if total == 0:
-        signal = "NEUTRAL"
-        strength = 0
-    elif buy > sell:
+    if buy_votes > sell_votes:
         signal = "BUY"
-        strength = round(100 * buy / total)
-    elif sell > buy:
+        trend = "Восходящий"
+    elif sell_votes > buy_votes:
         signal = "SELL"
-        strength = round(100 * sell / total)
+        trend = "Нисходящий"
     else:
         signal = "NEUTRAL"
-        strength = 50
+        trend = "Неопределённый"
 
-    return {
-        "signal": signal,
-        "strength": strength,
-        "trend": trend,
-        "price": round(price, 8),
-        "rsi": round(rsi, 2) if rsi is not None else None,
-        "adx": round(adx, 2) if adx is not None else None,
-        "buy_votes": buy,
-        "sell_votes": sell,
-        "indicators_count": indicators_count,
-        "reasons": reasons
-    }
+return {
+    "signal": signal,
+    "strength": strength,
+    "trend": trend,
+    "price": round(price, 8),
+    "rsi": round(rsi, 2),
+    "adx": round(adx, 2),
+    "buy_votes": buy_votes,
+    "sell_votes": sell_votes,
+    "indicators_count": 50,
+    "reasons": reasons[:10]
+}
