@@ -1,0 +1,18 @@
+services:
+
+- type: web
+  name: ai-market-analyzer-pro-2
+  runtime: python
+  plan: free
+  buildCommand: pip install -r requirements.txt
+  startCommand: python main.py
+  healthCheckPath: /
+  envVars:
+  - key: PYTHON_VERSION
+    value: 3.12.10
+  - key: BOT_TOKEN
+    sync: false
+  - key: WEBHOOK_SECRET
+    generateValue: true
+  - key: TWELVE_DATA_API_KEY
+    sync: false
